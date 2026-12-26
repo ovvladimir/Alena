@@ -1,9 +1,36 @@
 import os
+import ctypes
 import requests
 from key import API_KEY
 
+# Включаем поддержку цветного вывода в терминале Windows через WinAPI
+ctypes.windll.kernel32.SetConsoleMode(ctypes.windll.kernel32.GetStdHandle(-11), 7)
+GREEN = "\033[92m"
+RED = "\033[91m"
+RESET = "\033[0m"
 # Ключ Gemini API
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", API_KEY)
+
+MODEL_NAME = "gemini-3.5-flash-lite"
+BASE_MODEL_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}"
+)
+
+# Проверка доступа к Gemini
+def check_gemini_connection():
+    if not GEMINI_API_KEY:
+            return False, f"{RED}Ошибка: не указан ключ GEMINI_API_KEY в файле gemini_client.py.{RESET}"
+    try:
+        # Лёгкий запрос метаданных модели без генерации текста
+        url = f"{BASE_MODEL_URL}?key={GEMINI_API_KEY}"
+        res = requests.get(url, timeout=5)
+        if res.status_code == 200:
+            return True, f"{GREEN}Google Gemini API доступен{RESET}"
+        data = res.json()
+        err_msg = data.get("error", {}).get("message", f"код {res.status_code}")
+        return False, f"{RED}Google отклонил запрос: {err_msg}{RESET}"
+    except Exception as e:
+        return False, f"{RED}Нет связи с серверами Google: {e}{RESET}"
 
 def get_vladivostok_weather():
     """Запрашивает текущую погоду и прогноз на 3 дня во Владивостоке через Open-Meteo"""
@@ -48,9 +75,7 @@ def get_vladivostok_weather():
     return ""
 
 def ask_gemini(history):
-    """Отправляет историю диалога в Google Gemini и возвращает текстовый ответ"""
-    if not GEMINI_API_KEY or GEMINI_API_KEY == "ВАШ_КЛЮЧ_GEMINI_API":
-        return "Ошибка: не указан ключ GEMINI_API_KEY в файле gemini_client.py."
+    "Отправляет историю диалога в Google Gemini и возвращает текстовый ответ"
 
     last_user_msg = history[-1]["content"].lower()
     live_context = get_vladivostok_weather() if "погод" in last_user_msg else ""
@@ -70,18 +95,16 @@ def ask_gemini(history):
         f"встречный вопрос. Не знаешь ответ: так и скажи.{live_context}"
     )
 
-    # Собираем полный URL к модели gemini-3.5-flash-lite без искажений
-    url = "".join([
-        "https://",
-        "generativelanguage",
-        ".googleapis.com",
-        "/v1beta/models/gemini-3.5-flash-lite:generateContent?key=",
-        GEMINI_API_KEY
-    ])
+    # Собираем полный URL к модели gemini без искажений
+    url = f"{BASE_MODEL_URL}:generateContent?key={GEMINI_API_KEY}"
 
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": 500,
+            "temperature": 0.7
+        }
     }
 
     try:
@@ -90,6 +113,8 @@ def ask_gemini(history):
         if not res.ok or "error" in data:
             err_msg = data.get("error", {}).get("message", res.status_code)
             return f"Ошибка Google: {err_msg}"
-        return data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "Пустой ответ от модели.")
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        return reply if reply else "Пустой ответ от модели."
     except Exception as e:
         return f"Ошибка связи с нейросетью: {e}"

@@ -5,7 +5,7 @@
 # GigaAM (onnx-asr) загружается а C:\Users\Lenovo\.cache\huggingface\hub\models--istupakov--gigaam-v3-onnx\snapshots
 # Загрузка при первом запуске в указанные выше папки (строки в коде закоментированы), затем модели перемещаются в папку models
 
-' ВАЖНО! Для работы GEMINI необходим VPN'
+' ВАЖНО! Для работы GEMINI необходим VPN (не все WARP в Amnezia VPN подходят)'
 # Отключаем сетевые запросы Hugging Face (GigaAM) и скрываем предупреждение PyTorch
 import os
 import warnings
@@ -25,7 +25,7 @@ import sounddevice as sd
 import torch
 import vlc
 
-from gemini_client import ask_gemini
+from gemini_client import ask_gemini, check_gemini_connection
 
 
 WAKE_PATTERN = re.compile(r"^(?:(?:эй|ей|слушай)[,\s]+)?ал[её]на[,\s!?.]*", re.IGNORECASE)
@@ -114,7 +114,7 @@ def beep_processing():
 
 # --- ОЗВУЧКА SILERO ---
 def clean_text_for_silero(text):
-    text = text.replace("—", ",").replace(" - ", ", ")
+    text = text.replace("—", ",").replace("–", ",").replace(" - ", ", ")
     text = re.sub(r"[^а-яА-ЯёЁ0-9\s.,!?;:\-\+]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -133,19 +133,25 @@ def speak(text):
     if was_playing:
         radio_player.audio_set_volume(15)
 
-    try:
-        audio = silero_model.apply_tts(
-            text=safe_text,
-            speaker='xenia',
-            sample_rate=48000,
-            put_accent=True,
-            put_yo=True
-        )
-        sd.play(audio.numpy(), 48000)
-        sd.wait()
-        time.sleep(0.35)
+    # Разбиваем текст на предложения, чтобы Silero не обрывал длинные ответы
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', safe_text) if s.strip()]
 
-        # Очищаем очередь микрофона
+    try:
+        for sentence in sentences:
+            # Пропускаем обрывки, в которых нет ни одной буквы или цифры
+            if not re.search(r'[а-яА-ЯёЁ0-9]', sentence):
+                continue
+            audio = silero_model.apply_tts(
+                text=sentence,
+                speaker='xenia',
+                sample_rate=48000,
+                put_accent=True,
+                put_yo=True
+            )
+            sd.play(audio.numpy(), 48000)
+            sd.wait()
+
+        time.sleep(0.35)
         while not audio_queue.empty():
             audio_queue.get_nowait()
     except Exception as e:
@@ -283,7 +289,7 @@ def handle_pc_command(cmd):
     # Калькулятор (в современных Windows 10/11 процесс называется CalculatorApp.exe)
     if "калькулятор" in cmd:
         if any(w in cmd for w in ["закрой", "выключи", "убери"]):
-            os.system("taskkill /f /im CalculatorApp.exe >nul 2>&1")
+            subprocess.run(["taskkill", "/f", "/im", "CalculatorApp.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return "Закрываю калькулятор."
         subprocess.Popen("calc.exe")
         return "Запускаю калькулятор."
@@ -291,7 +297,7 @@ def handle_pc_command(cmd):
     # Блокнот
     if "блокнот" in cmd:
         if any(w in cmd for w in ["закрой", "выключи", "убери"]):
-            os.system("taskkill /f /im notepad.exe >nul 2>&1")
+            subprocess.run(["taskkill", "/f", "/im", "notepad.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return "Закрываю блокнот."
         subprocess.Popen("notepad.exe")
         return "Открываю блокнот."
@@ -301,7 +307,7 @@ def handle_pc_command(cmd):
         if any(w in cmd for w in ["закрой", "выключи", "убери"]):
             # Закрывает основные популярные браузеры
             for proc in ["chrome.exe", "msedge.exe", "browser.exe", "firefox.exe"]:
-                os.system(f"taskkill /f /im {proc} >nul 2>&1")
+                subprocess.run(["taskkill", "/f", "/im", proc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return "Закрываю браузер."
         if "ютуб" in cmd or "youtube" in cmd:
             webbrowser.open("https://youtube.com")
@@ -311,17 +317,17 @@ def handle_pc_command(cmd):
 
     # Питание компьютера
     if "выключи компьютер" in cmd or "заверши работу" in cmd:
-        os.system("shutdown /s /t 10")
+        subprocess.run(["shutdown", "/s", "/t", "10"])
         return "Выключаю компьютер через десять секунд. Для отмены скажите: отмени выключение."
 
     if "отмени выключение" in cmd or "отмена выключения" in cmd:
-        os.system("shutdown /a")
+        subprocess.run(["shutdown", "/a"])
         return "Выключение компьютера отменено."
 
     if "спящий режим" in cmd or "переведи в сон" in cmd:
         stop_radio()
         speak("Перевожу компьютер в спящий режим.")
-        os.system("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")
+        subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
         return ""
 
     return None
@@ -332,8 +338,14 @@ def main():
     chat_history = []
 
     with sd.InputStream(samplerate=samplerate, blocksize=512, dtype="float32", channels=1, callback=audio_callback):
-        speak("Привет! Как дела?")
-        print("\nОжидаю команду («Алёна...»)...")
+        is_ok, status_msg = check_gemini_connection()
+        print(f"Проверка нейросети: {status_msg}")
+        if is_ok:
+            speak("Привет! Алёна слушает.")
+            print("\nОжидаю вопрос или команду («Алёна...»)...")
+        else:
+            speak("Привет! Внимание: нейросеть сейчас недоступна, но команды компьютера работают.")
+            print("\nОжидаю команду («Алёна...»)...")
 
         while True:
             raw_text = listen_phrase(samplerate)
