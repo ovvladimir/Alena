@@ -1,0 +1,6 @@
+onnx-asr[cpu,hub]
+numpy
+requests
+sounddevice
+torch
+python-vlc
