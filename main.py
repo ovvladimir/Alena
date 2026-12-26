@@ -5,7 +5,7 @@
 # GigaAM (onnx-asr) загружается а C:\Users\Lenovo\.cache\huggingface\hub\models--istupakov--gigaam-v3-onnx\snapshots
 # Загрузка при первом запуске в указанные выше папки (строки в коде закоментированы), затем модели перемещаются в папку models
 
-' ВАЖНО! Для работы GEMINI необъодим VPN'
+' ВАЖНО! Для работы GEMINI необходим VPN'
 # Отключаем сетевые запросы Hugging Face (GigaAM) и скрываем предупреждение PyTorch
 import os
 import warnings
