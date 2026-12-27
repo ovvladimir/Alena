@@ -1,3 +1,12 @@
+# pip install "onnx-asr[cpu,hub]"
+# pip install python-vlc (также установить плейер vlc)
+
+# Silero (голосовой пакет) загружается в C:\Users\Lenovo\.cache\torch\hub\snakers4_silero-models_master и C:\Users\Lenovo\.cache\torch\hub\snakers4_silero-vad_master
+# GigaAM (onnx-asr) загружается а C:\Users\Lenovo\.cache\huggingface\hub\models--istupakov--gigaam-v3-onnx\snapshots
+# Загрузка при первом запуске в указанные выше папки (строки в коде закоментированы), затем модели перемещаются в папку models
+
+' ВАЖНО! Для работы GEMINI необходим VPN (не все WARP в Amnezia VPN подходят)'
+# Отключаем сетевые запросы Hugging Face (GigaAM) и скрываем предупреждение PyTorch
 import os
 import warnings
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -123,8 +132,8 @@ def monitor_interruption(samplerate=16000):
             continue
 
         prob = vad_model(torch.from_numpy(chunk), samplerate).item()
-        # Высокий порог (0.90), чтобы отсечь голос самой Алёны из колонок
-        if prob > 0.90:
+        # Повышенный порог отсечения шума (0.75), чтобы отсечь голос самой Алёны и другие голоса из колонок
+        if prob > 0.75:
             speech_chunks.append(chunk)
             if len(speech_chunks) >= int(0.5 * samplerate / 512):
                 audio_data = np.concatenate(speech_chunks)
