@@ -1,12 +1,3 @@
-# pip install "onnx-asr[cpu,hub]"
-# pip install python-vlc (также установить плейер vlc)
-
-# Silero (голосовой пакет) загружается в C:\Users\Lenovo\.cache\torch\hub\snakers4_silero-models_master и C:\Users\Lenovo\.cache\torch\hub\snakers4_silero-vad_master
-# GigaAM (onnx-asr) загружается а C:\Users\Lenovo\.cache\huggingface\hub\models--istupakov--gigaam-v3-onnx\snapshots
-# Загрузка при первом запуске в указанные выше папки (строки в коде закоментированы), затем модели перемещаются в папку models
-
-' ВАЖНО! Для работы GEMINI необходим VPN (не все WARP в Amnezia VPN подходят)'
-# Отключаем сетевые запросы Hugging Face (GigaAM) и скрываем предупреждение PyTorch
 import os
 import warnings
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -17,6 +8,7 @@ import time
 import queue
 import re
 import subprocess
+import threading
 import webbrowser
 import winsound
 import numpy as np
@@ -24,11 +16,12 @@ import onnx_asr
 import sounddevice as sd
 import torch
 import vlc
+import threading
 
-from gemini_client import ask_gemini, check_gemini_connection
-
+from gemini_client import ask_gemini_stream, check_gemini_connection
 
 WAKE_PATTERN = re.compile(r"^(?:(?:эй|ей|слушай)[,\s]+)?ал[её]на[,\s!?.]*", re.IGNORECASE)
+INTERRUPT_PATTERN = re.compile(r"\b(?:стоп|хватит|замолчи|тихо)\b", re.IGNORECASE)
 MAX_HISTORY_MESSAGES = 6
 
 """
@@ -58,6 +51,7 @@ print(f"Silero TTS использует устройство: {device}")
 silero_model.to(device)
 # --- КОНЕЦ ЗАГРУЗКИ МОДЕЛЕЙ --- #
 """
+
 # --- ПОЛНОСТЬЮ АВТОНОМНАЯ ЗАГРУЗКА МОДЕЛЕЙ --- #
 # Определяем папку models рядом со скриптом
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -97,88 +91,175 @@ silero_model.to(device)
 # --- КОНЕЦ ЗАГРУЗКИ МОДЕЛЕЙ --- #
 
 audio_queue = queue.Queue()
+is_speaking_now = threading.Event()
+stop_speaking_flag = threading.Event()
 
 def audio_callback(indata, frames, time_info, status):
-    """Забирает звук с микрофона в реальном времени (float32)."""
+    """Забирает звук с микрофона в реальном времени."""
     audio_queue.put(indata[:, 0].copy())
 
 # --- ЗВУКОВЫЕ СИГНАЛЫ ---
 def beep_wake():
-    """Приятный двойной сигнал вверх: Алёна услышала имя."""
-    winsound.Beep(700, 90)
-    winsound.Beep(1050, 120)
+    winsound.Beep(700, 70)
+    winsound.Beep(1050, 90)
 
 def beep_processing():
-    """Короткий низкий сигнал: запрос отправлен в нейросеть."""
-    winsound.Beep(550, 100)
+    winsound.Beep(550, 70)
 
-# --- ОЗВУЧКА SILERO ---
+# --- ОЗВУЧКА SILERO С ПРЕРЫВАНИЕМ И ПРЕДЗАГРУЗКОЙ ---
 def clean_text_for_silero(text):
     text = text.replace("—", ",").replace("–", ",").replace(" - ", ", ")
     text = re.sub(r"[^а-яА-ЯёЁ0-9\s.,!?;:\-\+]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
-def speak(text):
-    """Озвучивает текст голосом Silero (xenia) и очищает буфер микрофона от эха."""
-    if not text:
-        return
-    # В консоль выводим чистый текст без плюсов
-    print(f"Алёна: {text.replace('+', '')}")
-    
-    safe_text = clean_text_for_silero(text)
-    if not safe_text:
-        return
+def monitor_interruption(samplerate=16000):
+    """Фоновый поток: отслеживает только команду 'Стоп' во время озвучки."""
+    speech_chunks = []
+    vad_model.reset_states()
+    while is_speaking_now.is_set() and not stop_speaking_flag.is_set():
+        try:
+            chunk = audio_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+
+        prob = vad_model(torch.from_numpy(chunk), samplerate).item()
+        # Высокий порог (0.90), чтобы отсечь голос самой Алёны из колонок
+        if prob > 0.90:
+            speech_chunks.append(chunk)
+            if len(speech_chunks) >= int(0.5 * samplerate / 512):
+                audio_data = np.concatenate(speech_chunks)
+                text = asr_model.recognize(audio_data, sample_rate=samplerate)
+                if INTERRUPT_PATTERN.search(text):
+                    print(f"\n[Прервано пользователем]: {text}")
+                    stop_speaking_flag.set()
+                    sd.stop()
+                    break
+                speech_chunks.clear()
+        else:
+            speech_chunks.clear()
+
+def monitor_interruption(samplerate=16000):
+    """Фоновый поток: отслеживает 'Алёна' или 'Стоп' во время озвучки."""
+    speech_chunks = []
+    vad_model.reset_states()
+    while is_speaking_now.is_set() and not stop_speaking_flag.is_set():
+        try:
+            chunk = audio_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+
+        prob = vad_model(torch.from_numpy(chunk), samplerate).item()
+        if prob > 0.75:
+            speech_chunks.append(chunk)
+            if len(speech_chunks) >= int(0.6 * samplerate / 512):
+                audio_data = np.concatenate(speech_chunks)
+                text = asr_model.recognize(audio_data, sample_rate=samplerate)
+                if INTERRUPT_PATTERN.search(text):
+                    print(f"\n[Прервано пользователем]: {text}")
+                    stop_speaking_flag.set()
+                    sd.stop()
+                    break
+                speech_chunks.clear()
+        else:
+            speech_chunks.clear()
+
+def speak_stream(sentence_iterable):
+    """Принимает строку или генератор предложений, озвучивает голосом Silero (xenia) сразу и возвращает полный текст."""
+    if isinstance(sentence_iterable, str):
+        sentence_iterable = [sentence_iterable]
 
     was_playing = radio_player.is_playing()
     if was_playing:
         radio_player.audio_set_volume(15)
 
-    # Разбиваем текст на предложения, чтобы Silero не обрывал длинные ответы
-    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', safe_text) if s.strip()]
+    stop_speaking_flag.clear()
+    is_speaking_now.set()
+
+    while not audio_queue.empty():
+        audio_queue.get_nowait()
+
+    threading.Thread(target=monitor_interruption, daemon=True).start()
+
+    tts_queue = queue.Queue(maxsize=3)
+    full_reply = []
+
+    def tts_worker():
+        # В консоль выводим чистый текст
+        print("Алёна: ", end="", flush=True)
+        for raw_sentence in sentence_iterable:
+            if stop_speaking_flag.is_set():
+                break
+            clean_print = raw_sentence.replace('+', '')
+            print(clean_print, end=" ", flush=True)
+            full_reply.append(clean_print)
+
+            safe_text = clean_text_for_silero(raw_sentence)
+            if not safe_text or not re.search(r'[а-яА-ЯёЁ0-9]', safe_text):
+                continue
+
+            try:
+                audio = silero_model.apply_tts(
+                    text=safe_text,
+                    speaker='xenia',
+                    sample_rate=48000,
+                    put_accent=True,
+                    put_yo=True
+                )
+                tts_queue.put(audio.numpy())
+            except Exception as e:
+                print(f"\n[Ошибка синтеза]: {e}")
+        print()
+        tts_queue.put(None)
+
+    threading.Thread(target=tts_worker, daemon=True).start()
 
     try:
-        for sentence in sentences:
-            # Пропускаем обрывки, в которых нет ни одной буквы или цифры
-            if not re.search(r'[а-яА-ЯёЁ0-9]', sentence):
-                continue
-            audio = silero_model.apply_tts(
-                text=sentence,
-                speaker='xenia',
-                sample_rate=48000,
-                put_accent=True,
-                put_yo=True
-            )
-            sd.play(audio.numpy(), 48000)
-            sd.wait()
-
-        time.sleep(0.35)
+        while True:
+            audio_np = tts_queue.get()
+            if audio_np is None or stop_speaking_flag.is_set():
+                break
+            sd.play(audio_np, 48000)
+            while sd.get_stream().active:
+                if stop_speaking_flag.is_set():
+                    sd.stop()
+                    break
+                time.sleep(0.05)
+    finally:
+        is_speaking_now.clear()
+        time.sleep(0.25)
         while not audio_queue.empty():
             audio_queue.get_nowait()
-    except Exception as e:
-        print(f"[Ошибка синтеза речи]: {e}")
-    finally:
         if was_playing:
             radio_player.audio_set_volume(radio_state["volume"])
 
+    return " ".join(full_reply).strip()
+
 # --- ОФЛАЙН-СЛУШАТЕЛЬ GIGAAM + SILERO VAD ---
-def listen_phrase(samplerate=16000):
-    """Ждёт речь по VAD, записывает до паузы и распознаёт через GigaAM."""
+def listen_phrase(samplerate=16000, timeout_sec=None):
+    """Ждёт речь по VAD, записывает до паузы (0.45 сек) и распознаёт через GigaAM."""
     speech_buffer = []
     pre_buffer = []
     is_speaking = False
     silence_chunks = 0
 
     chunk_duration = 512 / samplerate
-    max_silence_chunks = int(0.75 / chunk_duration)
-    max_speech_chunks = int(25.0 / chunk_duration)
-    pre_buffer_limit = int(0.3 / chunk_duration)
+    max_silence_chunks = int(0.45 / chunk_duration)  # Ускорено с 0.75 до 0.45 сек
+    max_speech_chunks = int(20.0 / chunk_duration)
+    pre_buffer_limit = int(0.25 / chunk_duration)
+    start_time = time.time()
 
     vad_model.reset_states()
 
     while True:
-        chunk = audio_queue.get()
-        tensor_chunk = torch.from_numpy(chunk)
-        speech_prob = vad_model(tensor_chunk, samplerate).item()
+        if timeout_sec and not is_speaking and (time.time() - start_time > timeout_sec):
+            return ""
+
+        try:
+            chunk = audio_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+
+        speech_prob = vad_model(torch.from_numpy(chunk), samplerate).item()
 
         if speech_prob > 0.5:
             if not is_speaking:
@@ -201,6 +282,9 @@ def listen_phrase(samplerate=16000):
                 if len(pre_buffer) > pre_buffer_limit:
                     pre_buffer.pop(0)
 
+    if not speech_buffer:
+        return ""
+
     audio_data = np.concatenate(speech_buffer)
     text = asr_model.recognize(audio_data, sample_rate=samplerate)
     return text.strip()
@@ -212,14 +296,14 @@ def press_media_key(vk_code, times=1):
         ctypes.windll.user32.keybd_event(vk_code, 0, 2, 0)
 
 STREAMS = {
-    "nashe": "".join(["https://", "nashe1.hostingradio", ".ru:80/nashe-128.mp3"]),
-    "record_main": "".join(["https://", "radiorecord.hostingradio", ".ru/rr_main96.aacp"]),
-    "record_rock": "".join(["https://", "radiorecord.hostingradio", ".ru/rock96.aacp"]),
+    "nashe": "https://nashe1.hostingradio.ru/nashe-128.mp3",
+    "record_main": "https://radiorecord.hostingradio.ru/rr_main96.aacp",
+    "record_rock": "https://radiorecord.hostingradio.ru/rock96.aacp",
 }
 
 vlc_instance = vlc.Instance("--no-video", "--quiet")
 radio_player = vlc_instance.media_player_new()
-radio_state = {"volume": 80} 
+radio_state = {"volume": 80}
 
 def play_radio(stream_url):
     radio_player.stop()
@@ -232,8 +316,21 @@ def stop_radio():
     radio_player.stop()
 
 def handle_pc_command(cmd):
-    """Проверяет, является ли фраза локальной командой управления ПК."""
-    # Остановка фоновой музыки или радио (закрывает только скрытый браузер Playwright)
+    """Проверяет локальные команды управления ПК с учётом порядка приоритетов."""
+    # Явное отключение звука (гарантированный Mute без инверсии)
+    if any(w in cmd for w in ["выключи звук", "без звука", "отключи звук"]):
+        # Нажатие Volume Down снимает Mute, если он был, а последующий Mute гарантированно выключает звук
+        press_media_key(0xAE, times=1)
+        press_media_key(0xAD, times=1)
+        return "Звук выключен."
+
+    if any(w in cmd for w in ["включи звук", "верни звук"]):
+        # Любое изменение громкости в Windows автоматически снимает состояние Mute
+        press_media_key(0xAF, times=1)
+        press_media_key(0xAE, times=1)
+        return "Звук включён."
+
+    # Остановка радио/музыки
     if any(w in cmd for w in ["стоп", "выключи музыку", "выключи радио", "останови радио", "хватит играть"]):
         stop_radio()
         return "Выключаю."
@@ -251,7 +348,7 @@ def handle_pc_command(cmd):
         play_radio(STREAMS["nashe"])
         return "Включаю Наше Радио."
 
-    # Мгновенная пауза / продолжение через VLC
+    # Пауза / продолжение
     if any(w in cmd for w in ["пауза", "поставь на паузу", "воспроизведение", "продолжи", "возобнови", "играй дальше"]):
         radio_player.pause()
         return "Выполнено."
@@ -264,7 +361,7 @@ def handle_pc_command(cmd):
         press_media_key(0xB1, times=1)
         return "Возвращаю."
 
-    # Громкость (отдельно для радио VLC и для системы)
+    # Громкость
     if any(w in cmd for w in ["погромче", "прибавь звук", "увеличь громкость", "прибавь громкость"]):
         if radio_player.is_playing():
             radio_state["volume"] = min(100, radio_state["volume"] + 15)
@@ -280,10 +377,6 @@ def handle_pc_command(cmd):
         else:
             press_media_key(0xAE, times=5)
         return "Сделала потише."
-
-    if any(w in cmd for w in ["выключи звук", "без звука", "включи звук"]):
-        press_media_key(0xAD, times=1)
-        return "Переключила режим звука."
 
     # Программы и сайты
     # Калькулятор (в современных Windows 10/11 процесс называется CalculatorApp.exe)
@@ -326,10 +419,10 @@ def handle_pc_command(cmd):
 
     if "спящий режим" in cmd or "переведи в сон" in cmd:
         stop_radio()
-        speak("Перевожу компьютер в спящий режим.")
+        speak_stream("Перевожу компьютер в спящий режим.")
         subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
         return ""
-
+    
     return None
 
 # --- ОСНОВНОЙ ЦИКЛ ---
@@ -341,10 +434,10 @@ def main():
         is_ok, status_msg = check_gemini_connection()
         print(f"Проверка нейросети: {status_msg}")
         if is_ok:
-            speak("Привет! Алёна слушает.")
+            speak_stream("Привет! Алёна слушает.")
             print("\nОжидаю вопрос или команду («Алёна...»)...")
         else:
-            speak("Привет! Внимание: нейросеть сейчас недоступна, но команды компьютера работают.")
+            speak_stream("Привет! Внимание: нейросеть сейчас недоступна, но команды компьютера работают.")
             print("\nОжидаю команду («Алёна...»)...")
 
         while True:
@@ -363,8 +456,8 @@ def main():
             # Если сказали только "Алёна" и замолчали — ждём саму команду
             if not command:
                 print("Слушаю команду...")
-                command = listen_phrase(samplerate)
-                # Если снова начали фразу с "Алёна...", отрезаем имя
+                # Ограничиваем ожидание команды 7 секундами, чтобы не висеть вечно
+                command = listen_phrase(samplerate, timeout_sec=7.0)
                 command = WAKE_PATTERN.sub("", command).strip()
                 print(f"Команда: {command}")
 
@@ -377,13 +470,13 @@ def main():
             # Выход из программы
             if any(word in cmd_lower for word in ["выход", "отключись"]):
                 stop_radio()
-                speak("Пока пока ...")
+                speak_stream("Пока пока ...")
                 break
 
             # Очистка памяти диалога
             if any(phrase in cmd_lower for phrase in ["забудь", "новый диалог", "очисти память", "сбрось контекст"]):
                 chat_history.clear()
-                speak("Память диалога очищена. О чём поговорим?")
+                speak_stream("Память диалога очищена. О чём поговорим?")
                 print("\nОжидаю команду («Алёна...»)...")
                 continue
 
@@ -391,24 +484,26 @@ def main():
             pc_reply = handle_pc_command(cmd_lower)
             if pc_reply is not None:
                 if pc_reply:
-                    speak(pc_reply)
+                    speak_stream(pc_reply)
                 print("\nОжидаю команду («Алёна...»)...")
                 continue
 
-            # Отправляем вопрос в нейросеть (Gemini на Vercel)
+            # Отправляем вопрос в нейросеть
             beep_processing()
             chat_history.append({"role": "user", "content": command})
             if len(chat_history) > MAX_HISTORY_MESSAGES:
                 chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
             
-            answer = ask_gemini(chat_history)
-            speak(answer)
-            
-            chat_history.append({"role": "assistant", "content": answer})
+            answer_stream = ask_gemini_stream(chat_history)
+            full_answer = speak_stream(answer_stream)
+
+            if full_answer:
+                chat_history.append({"role": "assistant", "content": full_answer})
             if len(chat_history) > MAX_HISTORY_MESSAGES:
                 chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
-            
+
             print("\nОжидаю команду («Алёна...»)...")
 
 if __name__ == "__main__":
     main()
+    

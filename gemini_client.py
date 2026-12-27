@@ -1,4 +1,6 @@
 import os
+import re
+import json
 import ctypes
 import requests
 from key import API_KEY
@@ -8,22 +10,24 @@ ctypes.windll.kernel32.SetConsoleMode(ctypes.windll.kernel32.GetStdHandle(-11), 
 GREEN = "\033[92m"
 RED = "\033[91m"
 RESET = "\033[0m"
+
 # Ключ Gemini API
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", API_KEY)
 
 MODEL_NAME = "gemini-3.5-flash-lite"
-BASE_MODEL_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}"
-)
+BASE_MODEL_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}"
+
+# Переиспользуем TCP/TLS соединение для ускорения повторных запросов
+session = requests.Session()
 
 # Проверка доступа к Gemini
 def check_gemini_connection():
     if not GEMINI_API_KEY:
-            return False, f"{RED}Ошибка: не указан ключ GEMINI_API_KEY в файле gemini_client.py.{RESET}"
+        return False, f"{RED}Ошибка: не указан ключ GEMINI_API_KEY в файле key.py.{RESET}"
     try:
         # Лёгкий запрос метаданных модели без генерации текста
         url = f"{BASE_MODEL_URL}?key={GEMINI_API_KEY}"
-        res = requests.get(url, timeout=5)
+        res = session.get(url, timeout=5)
         if res.status_code == 200:
             return True, f"{GREEN}Google Gemini API доступен{RESET}"
         data = res.json()
@@ -33,18 +37,16 @@ def check_gemini_connection():
         return False, f"{RED}Нет связи с серверами Google: {e}{RESET}"
 
 def get_vladivostok_weather():
-    """Запрашивает текущую погоду и прогноз на 3 дня во Владивостоке через Open-Meteo"""
+    """Запрашивает текущую погоду и прогноз на 3 дня во Владивостоке через Open-Meteo."""
     try:
-        meteo_url = "".join([
-            "https://",
-            "api.open-meteo",
-            ".com/v1/forecast",
-            "?latitude=43.1155&longitude=131.8855",
-            "&current=temperature_2m,apparent_temperature,wind_speed_10m",
-            "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max",
+        meteo_url = (
+            "https://open-meteo.com"
+            "?latitude=43.1155&longitude=131.8855"
+            "&current=temperature_2m,apparent_temperature,wind_speed_10m"
+            "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max"
             "&wind_speed_unit=ms&timezone=Asia%2FVladivostok&forecast_days=3"
-        ])
-        m_res = requests.get(meteo_url, timeout=10)
+        )
+        m_res = session.get(meteo_url, timeout=3)
         if not m_res.ok:
             return ""
 
@@ -74,9 +76,8 @@ def get_vladivostok_weather():
         pass
     return ""
 
-def ask_gemini(history):
-    "Отправляет историю диалога в Google Gemini и возвращает текстовый ответ"
-
+def ask_gemini_stream(history):
+    """Генератор: запрашивает ответ потоком (SSE) и отдаёт его по мере готовности предложений."""
     last_user_msg = history[-1]["content"].lower()
     live_context = get_vladivostok_weather() if "погод" in last_user_msg else ""
 
@@ -96,7 +97,7 @@ def ask_gemini(history):
     )
 
     # Собираем полный URL к модели gemini без искажений
-    url = f"{BASE_MODEL_URL}:generateContent?key={GEMINI_API_KEY}"
+    url = f"{BASE_MODEL_URL}:streamGenerateContent?alt=sse&key={GEMINI_API_KEY}"
 
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -107,14 +108,47 @@ def ask_gemini(history):
         }
     }
 
+    buffer = ""
     try:
-        res = requests.post(url, json=payload, timeout=25)
-        data = res.json()
-        if not res.ok or "error" in data:
-            err_msg = data.get("error", {}).get("message", res.status_code)
-            return f"Ошибка Google: {err_msg}"
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-        return reply if reply else "Пустой ответ от модели."
+        with session.post(url, json=payload, stream=True, timeout=15) as res:
+            res.encoding = "utf-8"
+            if not res.ok:
+                try:
+                    err_msg = res.json().get("error", {}).get("message", res.status_code)
+                except Exception:
+                    err_msg = res.status_code
+                yield f"Ошибка Google: {err_msg}"
+                return
+
+            for raw_line in res.iter_lines(decode_unicode=True):
+                if not raw_line or not raw_line.startswith("data: "):
+                    continue
+                json_str = raw_line[6:].strip()
+                if not json_str or json_str == "[DONE]":
+                    continue
+
+                try:
+                    chunk_data = json.loads(json_str)
+                    parts = chunk_data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    for p in parts:
+                        if not p.get("thought") and "text" in p:
+                            buffer += p["text"]
+                except Exception:
+                    continue
+
+                # Как только в буфере накопилось законченное предложение — отдаём его на озвучку
+                while True:
+                    match = re.search(r'[.!?]+(?:\s+|$)', buffer)
+                    if not match:
+                        break
+                    end_idx = match.end()
+                    sentence = buffer[:end_idx].strip()
+                    buffer = buffer[end_idx:]
+                    if sentence:
+                        yield sentence
+
+            if buffer.strip():
+                yield buffer.strip()
+
     except Exception as e:
-        return f"Ошибка связи с нейросетью: {e}"
+        yield f"Ошибка связи с нейросетью: {e}"
