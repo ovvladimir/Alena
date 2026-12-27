@@ -29,7 +29,7 @@ import urllib.parse
 
 from gemini_client import ask_gemini_stream, check_gemini_connection
 
-WAKE_PATTERN = re.compile(r"^(?:(?:эй|ей|слушай)[,\s]+)?ал[её]на[,\s!?.]*", re.IGNORECASE)
+WAKE_PATTERN = re.compile(r"\bал[её]на\b[,\s!?.]*", re.IGNORECASE)
 INTERRUPT_PATTERN = re.compile(r"\b(?:стоп|хватит|замолчи|тихо)\b", re.IGNORECASE)
 MAX_HISTORY_MESSAGES = 6
 
@@ -444,11 +444,12 @@ def main():
                 continue
             print(f"Услышано: {raw_text}")
 
-            match = WAKE_PATTERN.match(raw_text)
+            match = WAKE_PATTERN.search(raw_text)
             if not match:
                 continue
 
             beep_wake()
+            # Берём только ту часть фразы, которая прозвучала ПОСЛЕ слова «Алёна»
             command = raw_text[match.end():].strip()
 
             # Если сказали только "Алёна" и замолчали — ждём саму команду
