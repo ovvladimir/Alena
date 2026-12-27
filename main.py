@@ -229,7 +229,7 @@ def listen_phrase(samplerate=16000, timeout_sec=None):
     silence_chunks = 0
 
     chunk_duration = 512 / samplerate
-    max_silence_chunks = int(0.45 / chunk_duration)  # Ускорено с 0.75 до 0.45 сек
+    max_silence_chunks = int(0.75 / chunk_duration)  # пауза человека, после которой Алёнв нвчинает отвечать
     max_speech_chunks = int(20.0 / chunk_duration)
     pre_buffer_limit = int(0.25 / chunk_duration)
     start_time = time.time()
