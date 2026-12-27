@@ -40,7 +40,7 @@ def get_vladivostok_weather():
     """Запрашивает текущую погоду и прогноз на 3 дня во Владивостоке через Open-Meteo."""
     try:
         meteo_url = (
-            "https://open-meteo.com"
+            "https://api." + "open-meteo.com" + "/v1/forecast"
             "?latitude=43.1155&longitude=131.8855"
             "&current=temperature_2m,apparent_temperature,wind_speed_10m"
             "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max"

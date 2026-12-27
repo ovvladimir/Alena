@@ -25,7 +25,7 @@ import onnx_asr
 import sounddevice as sd
 import torch
 import vlc
-import threading
+import urllib.parse
 
 from gemini_client import ask_gemini_stream, check_gemini_connection
 
@@ -133,34 +133,9 @@ def monitor_interruption(samplerate=16000):
 
         prob = vad_model(torch.from_numpy(chunk), samplerate).item()
         # Повышенный порог отсечения шума (0.75), чтобы отсечь голос самой Алёны и другие голоса из колонок
-        if prob > 0.75:
+        if prob > 0.70:
             speech_chunks.append(chunk)
             if len(speech_chunks) >= int(0.5 * samplerate / 512):
-                audio_data = np.concatenate(speech_chunks)
-                text = asr_model.recognize(audio_data, sample_rate=samplerate)
-                if INTERRUPT_PATTERN.search(text):
-                    print(f"\n[Прервано пользователем]: {text}")
-                    stop_speaking_flag.set()
-                    sd.stop()
-                    break
-                speech_chunks.clear()
-        else:
-            speech_chunks.clear()
-
-def monitor_interruption(samplerate=16000):
-    """Фоновый поток: отслеживает 'Алёна' или 'Стоп' во время озвучки."""
-    speech_chunks = []
-    vad_model.reset_states()
-    while is_speaking_now.is_set() and not stop_speaking_flag.is_set():
-        try:
-            chunk = audio_queue.get(timeout=0.1)
-        except queue.Empty:
-            continue
-
-        prob = vad_model(torch.from_numpy(chunk), samplerate).item()
-        if prob > 0.75:
-            speech_chunks.append(chunk)
-            if len(speech_chunks) >= int(0.6 * samplerate / 512):
                 audio_data = np.concatenate(speech_chunks)
                 text = asr_model.recognize(audio_data, sample_rate=samplerate)
                 if INTERRUPT_PATTERN.search(text):
@@ -187,7 +162,8 @@ def speak_stream(sentence_iterable):
     while not audio_queue.empty():
         audio_queue.get_nowait()
 
-    threading.Thread(target=monitor_interruption, daemon=True).start()
+    interrupt_thread = threading.Thread(target=monitor_interruption, daemon=True)
+    interrupt_thread.start()
 
     tts_queue = queue.Queue(maxsize=3)
     full_reply = []
@@ -235,6 +211,7 @@ def speak_stream(sentence_iterable):
                 time.sleep(0.05)
     finally:
         is_speaking_now.clear()
+        interrupt_thread.join(timeout=0.3)
         time.sleep(0.25)
         while not audio_queue.empty():
             audio_queue.get_nowait()
@@ -403,6 +380,18 @@ def handle_pc_command(cmd):
             return "Закрываю блокнот."
         subprocess.Popen("notepad.exe")
         return "Открываю блокнот."
+
+    # Поиск в браузере (Яндекс)
+    search_match = re.match(
+        r"^(?:найди в интернете|найди в яндексе|найди в браузере|найди|погугли|загугли|поищи)\s+(.+)",
+        cmd
+    )
+    if search_match:
+        query = search_match.group(1).strip()
+        params = urllib.parse.urlencode({"text": query})
+        base_url = "https://ya.ru" + "/search/?"
+        webbrowser.open(base_url + params)
+        return f"Ищу: {query}."
 
     # Браузер и Ютуб
     if "браузер" in cmd or "открой интернет" in cmd or "ютуб" in cmd or "youtube" in cmd:
