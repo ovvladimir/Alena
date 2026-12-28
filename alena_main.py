@@ -433,15 +433,17 @@ def main():
         gem_ok, gem_status = check_gemini_connection()
         gig_ok, gig_status = check_gigachat_connection()
         if gem_ok:
+            speak_stream("Привет! Алёна слушает.")
             print(f"{GREEN}[Нейросеть: Gemini]{RESET}")
         elif gig_ok:
+            speak_stream("Привет! Алёна слушает.")
             print(f"{GREEN}[Нейросеть: GigaChat]{RESET}")
         else:
+            speak_stream("Привет! Внимание: нейросети сейчас недоступны, но команды компьютера работают.")
             print(f"{RED}[Нейросети не доступны]{RESET}")
             print(f"Статус: {gem_status}")
             print(f"Статус: {gig_status}")
         
-        speak_stream("Привет! Алёна слушает.")
         print("\nОжидаю вопрос или команду («Алёна...»)...")
 
         while True:
