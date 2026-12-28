@@ -27,7 +27,8 @@ import torch
 import vlc
 import urllib.parse
 
-from gemini_client import ask_gemini_stream, check_gemini_connection
+from gemini_client import ask_gemini_stream, check_gemini_connection, RED, GREEN, RESET
+from gigachat_client import ask_gigachat_stream, check_gigachat_connection
 
 WAKE_PATTERN = re.compile(r"\bал[её]на\b[,\s!?.]*", re.IGNORECASE)
 INTERRUPT_PATTERN = re.compile(r"\b(?:стоп|хватит|замолчи|тихо)\b", re.IGNORECASE)
@@ -429,14 +430,19 @@ def main():
     chat_history = []
 
     with sd.InputStream(samplerate=samplerate, blocksize=512, dtype="float32", channels=1, callback=audio_callback):
-        is_ok, status_msg = check_gemini_connection()
-        print(f"Проверка нейросети: {status_msg}")
-        if is_ok:
-            speak_stream("Привет! Алёна слушает.")
-            print("\nОжидаю вопрос или команду («Алёна...»)...")
+        gem_ok, gem_status = check_gemini_connection()
+        gig_ok, gig_status = check_gigachat_connection()
+        if gem_ok:
+            print(f"{GREEN}[Нейросеть: Gemini]{RESET}")
+        elif gig_ok:
+            print(f"{GREEN}[Нейросеть: GigaChat]{RESET}")
         else:
-            speak_stream("Привет! Внимание: нейросеть сейчас недоступна, но команды компьютера работают.")
-            print("\nОжидаю команду («Алёна...»)...")
+            print(f"{RED}[Нейросети не доступны]{RESET}")
+            print(f"Статус: {gem_status}")
+            print(f"Статус: {gig_status}")
+        
+        speak_stream("Привет! Алёна слушает.")
+        print("\nОжидаю вопрос или команду («Алёна...»)...")
 
         while True:
             raw_text = listen_phrase(samplerate)
@@ -454,14 +460,14 @@ def main():
 
             # Если сказали только "Алёна" и замолчали — ждём саму команду
             if not command:
-                print("Слушаю команду...")
+                print("Слушаю ...")
                 # Ограничиваем ожидание команды 7 секундами, чтобы не висеть вечно
                 command = listen_phrase(samplerate, timeout_sec=7.0)
                 command = WAKE_PATTERN.sub("", command).strip()
                 print(f"Команда: {command}")
 
             if not command:
-                print("\nОжидаю команду («Алёна...»)...")
+                print("\nОжидаю вопрос или команду («Алёна...»)...")
                 continue
 
             cmd_lower = command.lower().rstrip(".,!?")
@@ -469,14 +475,14 @@ def main():
             # Выход из программы
             if any(word in cmd_lower for word in ["выход", "отключись"]):
                 stop_radio()
-                speak_stream("Пока пока ...")
+                speak_stream(f"{RED}Пока пока ...{RESET}")
                 break
 
             # Очистка памяти диалога
             if any(phrase in cmd_lower for phrase in ["забудь", "новый диалог", "очисти память", "сбрось контекст"]):
                 chat_history.clear()
                 speak_stream("Память диалога очищена. О чём поговорим?")
-                print("\nОжидаю команду («Алёна...»)...")
+                print("\nОжидаю вопрос или команду («Алёна...»)...")
                 continue
 
             # Локальные команды управления ПК
@@ -484,7 +490,7 @@ def main():
             if pc_reply is not None:
                 if pc_reply:
                     speak_stream(pc_reply)
-                print("\nОжидаю команду («Алёна...»)...")
+                print("\nОжидаю вопрос или команду («Алёна...»)...")
                 continue
 
             # Отправляем вопрос в нейросеть
@@ -492,8 +498,12 @@ def main():
             chat_history.append({"role": "user", "content": command})
             if len(chat_history) > MAX_HISTORY_MESSAGES:
                 chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
+
+            if gem_ok:
+                answer_stream = ask_gemini_stream(chat_history)
+            else:
+                answer_stream = ask_gigachat_stream(chat_history)
             
-            answer_stream = ask_gemini_stream(chat_history)
             full_answer = speak_stream(answer_stream)
 
             if full_answer:
@@ -501,7 +511,7 @@ def main():
             if len(chat_history) > MAX_HISTORY_MESSAGES:
                 chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
 
-            print("\nОжидаю команду («Алёна...»)...")
+            print("\nОжидаю вопрос или команду («Алёна...»)...")
 
 if __name__ == "__main__":
     main()
