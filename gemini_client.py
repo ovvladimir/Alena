@@ -27,7 +27,7 @@ def check_gemini_connection():
     try:
         # Лёгкий запрос метаданных модели без генерации текста
         url = f"{BASE_MODEL_URL}?key={GEMINI_API_KEY}"
-        res = session.get(url, timeout=2)
+        res = session.get(url, timeout=3)  # ждать 3 сек.
         if res.status_code == 200:
             return True, f"{GREEN}Google Gemini API доступен{RESET}"
         data = res.json()
