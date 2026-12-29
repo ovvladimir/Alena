@@ -31,7 +31,7 @@ from gemini_client import ask_gemini_stream, check_gemini_connection, RED, GREEN
 from gigachat_client import ask_gigachat_stream, check_gigachat_connection
 
 WAKE_PATTERN = re.compile(r"\bал[её]на\b[,\s!?.]*", re.IGNORECASE)
-INTERRUPT_PATTERN = re.compile(r"\b(?:стоп|хватит|замолчи|тихо)\b", re.IGNORECASE)
+INTERRUPT_PATTERN = re.compile(r"\b(?:стоп|stop|стой|хватит|замолчи|тихо)\b", re.IGNORECASE)
 MAX_HISTORY_MESSAGES = 6
 
 """
@@ -40,7 +40,7 @@ print("Загружаю офлайн-распознавание GigaAM (ONNX) и
 asr_model = onnx_asr.load_model("gigaam-v3-e2e-ctc", quantization="int8")
 
 device = torch.device('cpu')
-torch.set_num_threads(4)
+torch.set_num_threads(2)
 
 vad_model, _ = torch.hub.load(
     repo_or_dir='snakers4/silero-vad',
@@ -78,7 +78,7 @@ asr_model = onnx_asr.load_model(
 )
 
 device = torch.device('cpu')
-torch.set_num_threads(4)
+torch.set_num_threads(2)
 
 vad_model, _ = torch.hub.load(
     repo_or_dir=os.path.join(MODELS_DIR, "snakers4_silero-vad_master"),
@@ -100,13 +100,17 @@ silero_model, _ = torch.hub.load(
 silero_model.to(device)
 # --- КОНЕЦ ЗАГРУЗКИ МОДЕЛЕЙ --- #
 
-audio_queue = queue.Queue()
+audio_queue = queue.Queue(maxsize=200)
 is_speaking_now = threading.Event()
 stop_speaking_flag = threading.Event()
+model_lock = threading.Lock()
 
 def audio_callback(indata, frames, time_info, status):
-    """Забирает звук с микрофона в реальном времени."""
-    audio_queue.put(indata[:, 0].copy())
+    """Забирает звук с микрофона в реальном времени без переполнения памяти."""
+    try:
+        audio_queue.put_nowait(indata[:, 0].copy())
+    except queue.Full:
+        pass
 
 # --- ЗВУКОВЫЕ СИГНАЛЫ ---
 def beep_wake():
@@ -123,33 +127,46 @@ def clean_text_for_silero(text):
     return re.sub(r"\s+", " ", text).strip()
 
 def monitor_interruption(samplerate=16000):
-    """Фоновый поток: отслеживает только команду 'Стоп' во время озвучки."""
+    """Фоновый поток: отслеживает команду 'Стоп' во время озвучки."""
     speech_chunks = []
-    vad_model.reset_states()
+    silence_chunks = 0
+    with model_lock:
+        vad_model.reset_states()
+
+    min_chunks = int(0.45 * samplerate / 512)
+    max_silence = int(0.25 * samplerate / 512)
+
     while is_speaking_now.is_set() and not stop_speaking_flag.is_set():
         try:
             chunk = audio_queue.get(timeout=0.1)
         except queue.Empty:
             continue
 
-        prob = vad_model(torch.from_numpy(chunk), samplerate).item()
-        # Повышенный порог отсечения шума (0.75), чтобы отсечь голос самой Алёны и другие голоса из колонок
-        if prob > 0.70:
+        with model_lock:
+            prob = vad_model(torch.from_numpy(chunk), samplerate).item()
+
+        if prob > 0.55:
             speech_chunks.append(chunk)
-            if len(speech_chunks) >= int(0.5 * samplerate / 512):
+            silence_chunks = 0
+            if len(speech_chunks) >= min_chunks:
                 audio_data = np.concatenate(speech_chunks)
-                text = asr_model.recognize(audio_data, sample_rate=samplerate)
-                if INTERRUPT_PATTERN.search(text):
+                speech_chunks.clear()
+                with model_lock:
+                    text = asr_model.recognize(audio_data, sample_rate=samplerate)
+                if text and INTERRUPT_PATTERN.search(text):
                     print(f"\n[Прервано пользователем]: {text}")
                     stop_speaking_flag.set()
-                    sd.stop()
                     break
-                speech_chunks.clear()
         else:
-            speech_chunks.clear()
+            if speech_chunks:
+                silence_chunks += 1
+                speech_chunks.append(chunk)
+                if silence_chunks >= max_silence:
+                    speech_chunks.clear()
+                    silence_chunks = 0
 
 def speak_stream(sentence_iterable):
-    """Принимает строку или генератор предложений, озвучивает голосом Silero (xenia) сразу и возвращает полный текст."""
+    """Принимает строку или генератор предложений, синтезирует с предзагрузкой и озвучивает через единый OutputStream."""
     if isinstance(sentence_iterable, str):
         sentence_iterable = [sentence_iterable]
 
@@ -160,21 +177,52 @@ def speak_stream(sentence_iterable):
     stop_speaking_flag.clear()
     is_speaking_now.set()
 
-    while not audio_queue.empty():
-        audio_queue.get_nowait()
+    # Очищаем старые данные из очереди микрофона
+    while True:
+        try:
+            audio_queue.get_nowait()
+        except queue.Empty:
+            break
+
+    # Очередь предзагрузки: хранит до 2 готовых аудиофрагментов вперёд
+    tts_queue = queue.Queue(maxsize=2)
+
+    def playback_worker():
+        """Отдельный поток воспроизведения: не блокирует главный поток и Ctrl+C."""
+        try:
+            with sd.OutputStream(samplerate=48000, channels=1, dtype='float32') as out_stream:
+                while not stop_speaking_flag.is_set():
+                    try:
+                        audio_np = tts_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+
+                    # Сигнал завершения очереди
+                    if audio_np is None:
+                        break
+
+                    # Записываем аудио порциями, чтобы мгновенно реагировать на команду "Стоп"
+                    chunk_size = 4800  # 0.1 секунды при 48 кГц
+                    for i in range(0, len(audio_np), chunk_size):
+                        if stop_speaking_flag.is_set():
+                            break
+                        out_stream.write(audio_np[i:i + chunk_size])
+        except Exception as e:
+            print(f"\n[Ошибка аудиопотока]: {e}")
 
     interrupt_thread = threading.Thread(target=monitor_interruption, daemon=True)
+    play_thread = threading.Thread(target=playback_worker, daemon=True)
     interrupt_thread.start()
+    play_thread.start()
 
-    tts_queue = queue.Queue(maxsize=3)
     full_reply = []
+    print("Алёна: ", end="", flush=True)
 
-    def tts_worker():
-        # В консоль выводим чистый текст
-        print("Алёна: ", end="", flush=True)
+    try:
         for raw_sentence in sentence_iterable:
             if stop_speaking_flag.is_set():
                 break
+
             clean_print = raw_sentence.replace('+', '')
             print(clean_print, end=" ", flush=True)
             full_reply.append(clean_print)
@@ -184,38 +232,60 @@ def speak_stream(sentence_iterable):
                 continue
 
             try:
-                audio = silero_model.apply_tts(
-                    text=safe_text,
-                    speaker='xenia',
-                    sample_rate=48000,
-                    put_accent=True,
-                    put_yo=True
-                )
-                tts_queue.put(audio.numpy())
+                # Защищаем вызов PyTorch общим замком, чтобы избежать конфликта потоков с VAD/ASR
+                with model_lock:
+                    audio = silero_model.apply_tts(
+                        text=safe_text,
+                        speaker='xenia',
+                        sample_rate=48000,
+                        put_accent=True,
+                        put_yo=True
+                    )
+                audio_np = audio.numpy().astype(np.float32)
             except Exception as e:
                 print(f"\n[Ошибка синтеза]: {e}")
-        print()
-        tts_queue.put(None)
+                continue
 
-    threading.Thread(target=tts_worker, daemon=True).start()
-
-    try:
-        while True:
-            audio_np = tts_queue.get()
-            if audio_np is None or stop_speaking_flag.is_set():
-                break
-            sd.play(audio_np, 48000)
-            while sd.get_stream().active:
-                if stop_speaking_flag.is_set():
-                    sd.stop()
+            # Кладём готовый звук в очередь воспроизведения с таймаутом (не блокируя Ctrl+C)
+            while not stop_speaking_flag.is_set():
+                try:
+                    tts_queue.put(audio_np, timeout=0.1)
                     break
-                time.sleep(0.05)
+                except queue.Full:
+                    continue
+
+        # Сигнализируем потоку воспроизведения, что предложения закончились
+        if not stop_speaking_flag.is_set():
+            while not stop_speaking_flag.is_set():
+                try:
+                    tts_queue.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+        # Ждём окончания речи (короткие sleep позволяют Python мгновенно поймать Ctrl+C)
+        while play_thread.is_alive():
+            if stop_speaking_flag.is_set():
+                break
+            time.sleep(0.05)
+
+    except KeyboardInterrupt:
+        stop_speaking_flag.set()
+        raise
     finally:
+        print()
         is_speaking_now.clear()
-        interrupt_thread.join(timeout=0.3)
-        time.sleep(0.25)
-        while not audio_queue.empty():
-            audio_queue.get_nowait()
+        stop_speaking_flag.set()
+        play_thread.join(timeout=1.0)
+        interrupt_thread.join(timeout=1.0)
+
+        time.sleep(0.15)
+        while True:
+            try:
+                audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
         if was_playing:
             radio_player.audio_set_volume(radio_state["volume"])
 
@@ -223,19 +293,20 @@ def speak_stream(sentence_iterable):
 
 # --- ОФЛАЙН-СЛУШАТЕЛЬ GIGAAM + SILERO VAD ---
 def listen_phrase(samplerate=16000, timeout_sec=None):
-    """Ждёт речь по VAD, записывает до паузы (0.45 сек) и распознаёт через GigaAM."""
+    """Ждёт речь по VAD, записывает до паузы (0.75 сек) и распознаёт через GigaAM."""
     speech_buffer = []
     pre_buffer = []
     is_speaking = False
     silence_chunks = 0
 
     chunk_duration = 512 / samplerate
-    max_silence_chunks = int(0.75 / chunk_duration)  # пауза человека, после которой Алёнв нвчинает отвечать
+    max_silence_chunks = int(0.75 / chunk_duration)  # пауза человека, после которой Алёна начинает отвечать
     max_speech_chunks = int(20.0 / chunk_duration)
     pre_buffer_limit = int(0.25 / chunk_duration)
     start_time = time.time()
 
-    vad_model.reset_states()
+    with model_lock:
+        vad_model.reset_states()
 
     while True:
         if timeout_sec and not is_speaking and (time.time() - start_time > timeout_sec):
@@ -246,7 +317,8 @@ def listen_phrase(samplerate=16000, timeout_sec=None):
         except queue.Empty:
             continue
 
-        speech_prob = vad_model(torch.from_numpy(chunk), samplerate).item()
+        with model_lock:
+            speech_prob = vad_model(torch.from_numpy(chunk), samplerate).item()
 
         if speech_prob > 0.5:
             if not is_speaking:
@@ -273,7 +345,8 @@ def listen_phrase(samplerate=16000, timeout_sec=None):
         return ""
 
     audio_data = np.concatenate(speech_buffer)
-    text = asr_model.recognize(audio_data, sample_rate=samplerate)
+    with model_lock:
+        text = asr_model.recognize(audio_data, sample_rate=samplerate)
     return text.strip()
 
 # --- УПРАВЛЕНИЕ КОМПЬЮТЕРОМ WINDOWS ---
@@ -296,6 +369,7 @@ def play_radio(stream_url):
     radio_player.stop()
     media = vlc_instance.media_new(stream_url)
     radio_player.set_media(media)
+    media.release()
     radio_player.audio_set_volume(radio_state["volume"])
     radio_player.play()
 
@@ -304,12 +378,6 @@ def stop_radio():
 
 def handle_pc_command(cmd):
     """Проверяет локальные команды управления ПК с учётом порядка приоритетов."""
-    # Явное отключение звука (гарантированный Mute без инверсии)
-    if any(w in cmd for w in ["выключи звук", "без звука", "отключи звук"]):
-        # Нажатие Volume Down снимает Mute, если он был, а последующий Mute гарантированно выключает звук
-        press_media_key(0xAE, times=1)
-        press_media_key(0xAD, times=1)
-        return "Звук выключен."
 
     if any(w in cmd for w in ["включи звук", "верни звук"]):
         # Любое изменение громкости в Windows автоматически снимает состояние Mute
@@ -321,6 +389,13 @@ def handle_pc_command(cmd):
     if any(w in cmd for w in ["стоп", "выключи музыку", "выключи радио", "останови радио", "хватит играть"]):
         stop_radio()
         return "Выключаю."
+
+    # Явное отключение звука (гарантированный Mute без инверсии)
+    if any(w in cmd for w in ["выключи звук", "без звука", "отключи звук"]):
+        # Нажатие Volume Down снимает Mute, если он был, а последующий Mute гарантированно выключает звук
+        press_media_key(0xAE, times=1)
+        press_media_key(0xAD, times=1)
+        return "Звук выключен."
 
     # Запуск Radio Record
     if "радио" in cmd or "рекорд" in cmd:
@@ -336,15 +411,15 @@ def handle_pc_command(cmd):
         return "Включаю Наше Радио."
 
     # Пауза / продолжение
-    if any(w in cmd for w in ["пауза", "поставь на паузу", "воспроизведение", "продолжи", "возобнови", "играй дальше"]):
+    if any(w in cmd for w in ["пауза", "поставь на паузу", "воспроизведение", "продолжи", "возобнови"]):
         radio_player.pause()
         return "Выполнено."
 
-    if any(w in cmd for w in ["следующий трек", "дальше", "переключи трек", "следующая песня"]):
+    if any(w in cmd for w in ["следующий трек", "переключи трек", "следующая песня"]):
         press_media_key(0xB0, times=1)
         return "Переключаю."
 
-    if any(w in cmd for w in ["предыдущий трек", "назад", "верни трек", "предыдущая песня"]):
+    if any(w in cmd for w in ["предыдущий трек", "верни трек", "предыдущая песня"]):
         press_media_key(0xB1, times=1)
         return "Возвращаю."
 
@@ -384,7 +459,7 @@ def handle_pc_command(cmd):
 
     # Поиск в браузере (Яндекс)
     search_match = re.match(
-        r"^(?:найди в интернете|найди в яндексе|найди в браузере|найди|погугли|загугли|поищи)\s+(.+)",
+        r"^(?:найди в интернете|найди в яндексе|найди в браузере|найди|погугли|загугли|поищи)\s+(?:пожалуйста\s+)?(.+)",
         cmd
     )
     if search_match:
@@ -428,21 +503,24 @@ def handle_pc_command(cmd):
 def main():
     samplerate = 16000
     chat_history = []
+    gem_ok = False
+    giga_ok = False
 
     with sd.InputStream(samplerate=samplerate, blocksize=512, dtype="float32", channels=1, callback=audio_callback):
         gem_ok, gem_status = check_gemini_connection()
-        gig_ok, gig_status = check_gigachat_connection()
         if gem_ok:
-            speak_stream("Привет! Алёна слушает.")
             print(f"{GREEN}[Нейросеть: Gemini]{RESET}")
-        elif gig_ok:
             speak_stream("Привет! Алёна слушает.")
-            print(f"{GREEN}[Нейросеть: GigaChat]{RESET}")
         else:
-            speak_stream("Привет! Внимание: нейросети сейчас недоступны, но команды компьютера работают.")
-            print(f"{RED}[Нейросети не доступны]{RESET}")
-            print(f"Статус: {gem_status}")
-            print(f"Статус: {gig_status}")
+            print(f"Статус: {gem_status}. {GREEN}Переходим на GigaChat.{RESET}")
+            giga_ok, giga_status = check_gigachat_connection()
+            if giga_ok:
+                print(f"{GREEN}[Нейросеть: GigaChat]{RESET}")
+                speak_stream("Привет! Алёна слушает.")
+            else:
+                print(f"Статус: {giga_status}")
+                print(f"{RED}[Нейросети не доступны]{RESET}")
+                speak_stream("Привет! Внимание: нейросети сейчас недоступны, но команды компьютера работают.")
         
         print("\nОжидаю вопрос или команду («Алёна...»)...")
 
@@ -451,6 +529,9 @@ def main():
             if not raw_text:
                 continue
             print(f"Услышано: {raw_text}")
+            # Если слово "Стоп" / "Stop." прилетело с опозданием — просто игнорируем его
+            if INTERRUPT_PATTERN.fullmatch(raw_text.strip(" .!?")):
+                continue
 
             match = WAKE_PATTERN.search(raw_text)
             if not match:
@@ -477,11 +558,11 @@ def main():
             # Выход из программы
             if any(word in cmd_lower for word in ["выход", "отключись"]):
                 stop_radio()
-                speak_stream(f"{RED}Пока пока ...{RESET}")
+                speak_stream("Пока пока ...")
                 break
 
             # Очистка памяти диалога
-            if any(phrase in cmd_lower for phrase in ["забудь", "новый диалог", "очисти память", "сбрось контекст"]):
+            if any(phrase in cmd_lower for phrase in ["новый диалог", "очисти память", "сбрось контекст"]):
                 chat_history.clear()
                 speak_stream("Память диалога очищена. О чём поговорим?")
                 print("\nОжидаю вопрос или команду («Алёна...»)...")
@@ -496,25 +577,31 @@ def main():
                 continue
 
             # Отправляем вопрос в нейросеть
+            if not gem_ok and not giga_ok:
+                speak_stream("Извини, нейросети сейчас недоступны. Я могу выполнять только команды компьютера.")
+                print("\nОжидаю вопрос или команду («Алёна...»)...")
+                continue
+
             beep_processing()
-            chat_history.append({"role": "user", "content": command})
-            if len(chat_history) > MAX_HISTORY_MESSAGES:
-                chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
+            
+            # Формируем временную историю с новым вопросом, не меняя основную
+            temp_history = chat_history + [{"role": "user", "content": command}]
 
             if gem_ok:
-                answer_stream = ask_gemini_stream(chat_history)
+                answer_stream = ask_gemini_stream(temp_history)
             else:
-                answer_stream = ask_gigachat_stream(chat_history)
+                answer_stream = ask_gigachat_stream(temp_history)
             
             full_answer = speak_stream(answer_stream)
 
+            # Сохраняем в память только если ответ реально был получен
             if full_answer:
+                chat_history.append({"role": "user", "content": command})
                 chat_history.append({"role": "assistant", "content": full_answer})
-            if len(chat_history) > MAX_HISTORY_MESSAGES:
-                chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
+                if len(chat_history) > MAX_HISTORY_MESSAGES:
+                    chat_history = chat_history[-MAX_HISTORY_MESSAGES:]
 
             print("\nОжидаю вопрос или команду («Алёна...»)...")
 
 if __name__ == "__main__":
     main()
-    
