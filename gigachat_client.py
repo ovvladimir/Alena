@@ -24,7 +24,8 @@ RESET = "\033[0m"
 
 AUTH_KEY = os.getenv("GIGACHAT_AUTH_KEY", GIGACHAT_AUTH_KEY)
 SCOPE = "GIGACHAT_API_PERS"
-MODEL_NAME = "GigaChat-2"
+MODEL_NAME = "GigaChat-3-Lightning"
+# MODEL_NAME = "GigaChat-2"
 
 OAUTH_URL = "".join(["https://", "ngw.devices.", "sberbank.ru:9443", "/api/v2/oauth"])
 CHAT_URL = "".join(["https://", "api.giga.", "chat", "/v1/chat/completions"])
