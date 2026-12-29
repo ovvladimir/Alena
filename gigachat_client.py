@@ -6,6 +6,7 @@ import uuid
 import ctypes
 import urllib3
 import requests
+from num2words import num2words
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -32,6 +33,82 @@ session = requests.Session()
 session.headers.update({"User-Agent": "AlenaAssistant/1.0"})
 token_cache = {"access_token": None, "expires_at": 0}
 
+
+def normalize_for_silero(text):
+    """Переводит числа, дроби и частые сокращения в текст для Silero TTS."""
+    units = {
+        r"км/ч": ("километр в час", "километра в час", "километров в час"),
+        r"м/с": ("метр в секунду", "метра в секунду", "метров в секунду"),
+        r"тыс\.?\s*км": ("тысяча километров", "тысячи километров", "тысяч километров"),
+        r"млн\.?\s*км": ("миллион километров", "миллиона километров", "миллионов километров"),
+        r"км": ("километр", "километра", "километров"),
+        r"м": ("метр", "метра", "метров"),
+        r"°\s*[cсCС]?": ("градус", "градуса", "градусов"),
+        r"%": ("процент", "процента", "процентов"),
+    }
+
+    def get_plural(n, forms):
+        n = abs(int(n)) % 100
+        if 11 <= n <= 19:
+            return forms[2]
+        n %= 10
+        if n == 1:
+            return forms[0]
+        if 2 <= n <= 4:
+            return forms[1]
+        return forms[2]
+
+    # Целые числа с единицами измерения (142 984 км, -5°C)
+    for pattern, forms in units.items():
+        regex = rf"(?<!\d)(?<!\d[.,])(-?\d[\d\s\u00a0]*\d|-?\d)\s*{pattern}(?=\s|[.,!?]|$)"
+
+        def repl_unit(m, f=forms):
+            raw = m.group(1).replace(" ", "").replace("\u00a0", "")
+            val = int(raw)
+            prefix = "минус " if val < 0 else ""
+            words = num2words(abs(val), lang="ru")
+            return f"{prefix}{words} {get_plural(val, f)}"
+
+        text = re.sub(regex, repl_unit, text)
+
+    # Десятичные дроби (3,14 или -2,5)
+    def repl_float(m):
+        sign = "минус " if m.group(1).startswith("-") else ""
+        whole = abs(int(m.group(1).replace(" ", "").replace("\u00a0", "")))
+        frac_str = m.group(2)
+        frac = int(frac_str)
+        whole_word = num2words(whole, lang="ru")
+        frac_word = num2words(frac, lang="ru")
+        if len(frac_str) == 1:
+            suffix = "десятая" if frac % 10 == 1 and frac != 11 else "десятых"
+        else:
+            suffix = "сотая" if frac % 10 == 1 and frac != 11 else "сотых"
+        return f"{sign}{whole_word} целых {frac_word} {suffix}"
+
+    text = re.sub(r"(?<!\d)(-?\d[\d\s\u00a0]*\d|-?\d)[.,](\d{1,2})\b", repl_float, text)
+
+    # Оставшиеся сокращения после дробных чисел (например: "три целых пять десятых км")
+    tail_units = [
+        (r"\bкм/ч\b", "километров в час"),
+        (r"\bм/с\b", "метров в секунду"),
+        (r"\bтыс\.?\s*км\b", "тысяч километров"),
+        (r"\bмлн\.?\s*км\b", "миллионов километров"),
+        (r"\bкм\b", "километров"),
+        (r"°\s*[cсCС]?", "градусов"),
+        (r"%", "процентов"),
+    ]
+    for pat, word in tail_units:
+        text = re.sub(pat, word, text)
+
+    # Все оставшиеся целые числа (без захвата дефиса внутри диапазонов вроде 10-15)
+    def repl_int(m):
+        raw = m.group(0).replace(" ", "").replace("\u00a0", "")
+        val = int(raw)
+        prefix = "минус " if val < 0 else ""
+        return prefix + num2words(abs(val), lang="ru")
+
+    text = re.sub(r"(?<!\d)(-?\d[\d\s\u00a0]*\d|-?\d)", repl_int, text)
+    return text
 
 def _get_access_token():
     """Получает или обновляет временный токен доступа (живёт 30 минут)."""
@@ -144,10 +221,15 @@ def get_currency_rates():
             if item:
                 nominal = item.get("Nominal", 1)
                 value = item.get("Value", 0)
-                if nominal == 1:
-                    rates_parts.append(f"{name}: {value:.2f} руб.")
-                else:
-                    rates_parts.append(f"{nominal} {name}: {value:.2f} руб.")
+                rub = int(value)
+                kop = round((value - rub) * 100)
+                if kop == 100:
+                    rub += 1
+                    kop = 0
+                nom_str = "1 единицу" if nominal == 1 else f"{nominal} единиц"
+                rates_parts.append(
+                    f"{name} (за {nom_str}): {rub} руб. {kop:02d} коп. (ровно {value:.4f} руб.)"
+                )
 
         if rates_parts:
             date_str = data.get("Date", "")[:10]
@@ -181,10 +263,11 @@ def ask_gigachat_stream(history):
 
     system_prompt = (
         "Тебя зовут Алёна. Ты голосовой ассистент. Отвечай по-русски, кратко (2-3 предложения), "
-        "без markdown-разметки, звёздочек, кавычек и списков. Все числа и градусы пиши словами прописью: "
-        "градусы и ветер округляй до целых значений без десятых долей (например: минус шестнадцать градусов, "
-        "ветер шесть метров в секунду), а курсы валют называй точно в рублях и копейках "
-        "(например: восемьдесят один рубль девяносто семь копеек). "
+        "без markdown-разметки, звёздочек, кавычек и списков. Никогда не используй цифры 0-9: "
+        "все числа, включая большие, даты и градусы, пиши строго словами прописью в нужном падеже "
+        "(например: около ста сорока трёх тысяч километров). Градусы и ветер округляй до целых значений "
+        "без десятых долей (например: минус шестнадцать градусов, ветер шесть метров в секунду), "
+        "а курсы валют называй точно в рублях и копейках (например: восемьдесят один рубль девяносто семь копеек). "
         "Не ставь знак плюс в обычных словах, ставь знак плюс перед ударной гласной "
         "только в словах-омографах, где от ударения зависит смысл (например: з+амок, м+ука). "
         "Отвечай тепло и с лёгкой иронией, к пользователю на «ты». В конце ответа иногда, не каждый раз, "
@@ -249,21 +332,21 @@ def ask_gigachat_stream(history):
                 continue
 
             while True:
-                match = re.search(r'(?<!\bг)(?<!\bул)(?<!\bд)(?<!\bт\.е)(?<!\bт\.д)[.!?]+(?:\s+|$)', buffer)
+                match = re.search(r'(?<!\bг)(?<!\bул)(?<!\bд)(?<!\bт\.е)(?<!\bт\.д)(?<!\bтыс)(?<!\bмлн)(?<!\bмлрд)[.!?]+(?:\s+|$)', buffer)
                 if not match:
                     break
                 end_idx = match.end()
                 sentence = buffer[:end_idx].strip()
                 buffer = buffer[end_idx:]
                 if sentence:
-                    yield sentence
+                    yield normalize_for_silero(sentence)
 
         if buffer.strip():
-            yield buffer.strip()
+            yield normalize_for_silero(buffer.strip())
 
     except Exception as e:
         if buffer.strip():
-            yield buffer.strip()
+            yield normalize_for_silero(buffer.strip())
         print(f"\n{RED}[GigaChat Stream Error]: {e}{RESET}")
     finally:
         if res is not None:
