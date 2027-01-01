@@ -27,12 +27,16 @@ import torch
 import vlc
 import urllib.parse
 
+from cat_avatar import CatOverlay
+
 from gemini_client import ask_gemini_stream, check_gemini_connection, RED, GREEN, RESET
 from gigachat_client import ask_gigachat_stream, check_gigachat_connection
 
 WAKE_PATTERN = re.compile(r"\bал[её]на\b[,\s!?.]*", re.IGNORECASE)
 INTERRUPT_PATTERN = re.compile(r"\b(?:стоп|stop|стой|хватит|замолчи|тихо)\b", re.IGNORECASE)
 MAX_HISTORY_MESSAGES = 6
+
+avatar = None
 
 """
 # --- ЗАГРУЗКА МОДЕЛЕЙ --- #
@@ -188,27 +192,45 @@ def speak_stream(sentence_iterable):
     tts_queue = queue.Queue(maxsize=2)
 
     def playback_worker():
-        """Отдельный поток воспроизведения: не блокирует главный поток и Ctrl+C."""
+        """Отдельный поток воспроизведения: не блокирует главный поток и обновляет анимацию кота."""
         try:
-            with sd.OutputStream(samplerate=48000, channels=1, dtype='float32') as out_stream:
+            with sd.OutputStream(
+                samplerate=48000, channels=1, dtype="float32"
+            ) as out_stream:
                 while not stop_speaking_flag.is_set():
                     try:
                         audio_np = tts_queue.get(timeout=0.1)
                     except queue.Empty:
+                        if avatar:
+                            avatar.set_speech_state(False, 0.0)
                         continue
 
                     # Сигнал завершения очереди
                     if audio_np is None:
                         break
 
-                    # Записываем аудио порциями, чтобы мгновенно реагировать на команду "Стоп"
-                    chunk_size = 4800  # 0.1 секунды при 48 кГц
+                    # Порции по 1600 сэмплов (~33 мс) для плавной синхронизации губ (30 FPS)
+                    chunk_size = 1600
                     for i in range(0, len(audio_np), chunk_size):
                         if stop_speaking_flag.is_set():
                             break
-                        out_stream.write(audio_np[i:i + chunk_size])
+                        piece = audio_np[i : i + chunk_size]
+
+                        # Вычисляем громкость (RMS) кусочка и передаём коту
+                        if avatar:
+                            rms = float(np.sqrt(np.mean(piece**2)))
+                            avatar.set_speech_state(True, rms)
+
+                        out_stream.write(piece)
+
+                    # Пауза между предложениями — закрываем рот
+                    if avatar:
+                        avatar.set_speech_state(False, 0.0)
         except Exception as e:
             print(f"\n[Ошибка аудиопотока]: {e}")
+        finally:
+            if avatar:
+                avatar.set_speech_state(False, 0.0)
 
     interrupt_thread = threading.Thread(target=monitor_interruption, daemon=True)
     play_thread = threading.Thread(target=playback_worker, daemon=True)
@@ -272,7 +294,10 @@ def speak_stream(sentence_iterable):
     except KeyboardInterrupt:
         stop_speaking_flag.set()
         raise
-    finally:
+
+    finally:  # <-- Вот этот блок в конце speak_stream
+        if avatar:
+            avatar.set_speech_state(False, 0.0)
         print()
         is_speaking_now.clear()
         stop_speaking_flag.set()
@@ -559,7 +584,10 @@ def main():
             if any(word in cmd_lower for word in ["выход", "отключись"]):
                 stop_radio()
                 speak_stream("Пока пока ...")
-                break
+                if avatar:
+                    avatar.close()
+                    time.sleep(0.1)
+                os._exit(0)
 
             # Очистка памяти диалога
             if any(phrase in cmd_lower for phrase in ["новый диалог", "очисти память", "сбрось контекст"]):
@@ -604,4 +632,14 @@ def main():
             print("\nОжидаю вопрос или команду («Алёна...»)...")
 
 if __name__ == "__main__":
-    main()
+    avatar = CatOverlay()
+
+    # Запускаем голосовой цикл Алёны в фоновом потоке
+    assistant_thread = threading.Thread(target=main, daemon=True)
+    assistant_thread.start()
+
+    # Запускаем окно кота в главном потоке (требование Windows/Tkinter)
+    try:
+        avatar.start()
+    except KeyboardInterrupt:
+        print("\nЗавершение работы...")
