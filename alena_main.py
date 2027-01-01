@@ -319,6 +319,9 @@ def speak_stream(sentence_iterable):
 # --- ОФЛАЙН-СЛУШАТЕЛЬ GIGAAM + SILERO VAD ---
 def listen_phrase(samplerate=16000, timeout_sec=None):
     """Ждёт речь по VAD, записывает до паузы (0.75 сек) и распознаёт через GigaAM."""
+    MIN_VOICE_RMS = 0.01  # Всё, что ниже MIN_VOICE_RMS программа считает фоном/тишиной и игнорирует (подбирается под микрофон: от 0.01 до 0.03).
+    VAD_THRESHOLD = 0.7  # Порог уверенности VAD (вместо 0.5). 0.75 реагирует только на чёткий голос рядом с микрофоном.
+
     speech_buffer = []
     pre_buffer = []
     is_speaking = False
@@ -342,10 +345,19 @@ def listen_phrase(samplerate=16000, timeout_sec=None):
         except queue.Empty:
             continue
 
+        # Вычисляем громкость текущего кусочка с микрофона
+        rms = float(np.sqrt(np.mean(chunk**2)))
+        if rms < MIN_VOICE_RMS and not is_speaking:
+            # Считаем тихим фоном: обновляем pre_buffer, но не запускаем запись речи
+            pre_buffer.append(chunk)
+            if len(pre_buffer) > pre_buffer_limit:
+                pre_buffer.pop(0)
+            continue
+
         with model_lock:
             speech_prob = vad_model(torch.from_numpy(chunk), samplerate).item()
 
-        if speech_prob > 0.5:
+        if speech_prob > VAD_THRESHOLD:  # Реагирует только на чёткий голос рядом с микрофоном
             if not is_speaking:
                 is_speaking = True
                 speech_buffer.extend(pre_buffer)
