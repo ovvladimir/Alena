@@ -289,66 +289,64 @@ def ask_gigachat_stream(history):
         "messages": messages,
         "stream": True,
         "max_tokens": 1000,
-        "temperature": 0.7
+        "temperature": 0.7,
     }
 
     buffer = ""
-    res = None
     try:
-        res = session.post(CHAT_URL, headers=headers, json=payload, stream=True, verify=False, timeout=(5, 25))
-        
-        if res.status_code == 401:
-            res.close()
-            res = None
-            token_cache["access_token"] = None
-            new_token, err = _get_access_token()
-            if not new_token:
-                print(f"\n{RED}[GigaChat Re-Auth Error]: {err}{RESET}")
-                return
-            headers["Authorization"] = f"Bearer {new_token}"
-            res = session.post(CHAT_URL, headers=headers, json=payload, stream=True, verify=False, timeout=(5, 25))
+        for attempt in range(2):
+            with session.post(CHAT_URL, headers=headers, json=payload, stream=True, verify=False, timeout=(5, 25)) as res:
+                if res.status_code == 401 and attempt == 0:
+                    token_cache["access_token"] = None
+                    new_token, err = _get_access_token()
+                    if not new_token:
+                        print(f"\n{RED}[GigaChat Re-Auth Error]: {err}{RESET}")
+                        return
+                    headers["Authorization"] = f"Bearer {new_token}"
+                    continue
 
-        res.encoding = "utf-8"
-        if not res.ok:
-            print(f"\n{RED}[GigaChat HTTP {res.status_code}]: {res.text[:200]}{RESET}")
-            return
+                res.encoding = "utf-8"
+                if not res.ok:
+                    print(f"\n{RED}[GigaChat HTTP {res.status_code}]: {res.text[:200]}{RESET}")
+                    return
 
-        for raw_line in res.iter_lines(decode_unicode=True):
-            if not raw_line or not raw_line.startswith("data: "):
-                continue
-            json_str = raw_line[6:].strip()
-            if not json_str:
-                continue
-            if json_str == "[DONE]":
+                for raw_line in res.iter_lines(decode_unicode=True):
+                    if not raw_line or not raw_line.startswith("data: "):
+                        continue
+                    json_str = raw_line[6:].strip()
+                    if not json_str:
+                        continue
+                    if json_str == "[DONE]":
+                        break
+
+                    try:
+                        chunk_data = json.loads(json_str)
+                        choices = chunk_data.get("choices")
+                        if choices:
+                            delta = choices[0].get("delta", {})
+                            if delta.get("content"):
+                                buffer += delta["content"]
+                    except Exception:
+                        continue
+
+                    while True:
+                        match = re.search(
+                            r'(?<!\bг)(?<!\bул)(?<!\bд)(?<!\bт\.е)(?<!\bт\.д)(?<!\bтыс)(?<!\bмлн)(?<!\bмлрд)[.!?]+(?:\s+|$)',
+                            buffer,
+                        )
+                        if not match:
+                            break
+                        end_idx = match.end()
+                        sentence = buffer[:end_idx].strip()
+                        buffer = buffer[end_idx:]
+                        if sentence:
+                            yield normalize_for_silero(sentence)
+
+                if buffer.strip():
+                    yield normalize_for_silero(buffer.strip())
                 break
-
-            try:
-                chunk_data = json.loads(json_str)
-                choices = chunk_data.get("choices")
-                if choices:
-                    delta = choices[0].get("delta", {})
-                    if delta.get("content"):
-                        buffer += delta["content"]
-            except Exception:
-                continue
-
-            while True:
-                match = re.search(r'(?<!\bг)(?<!\bул)(?<!\bд)(?<!\bт\.е)(?<!\bт\.д)(?<!\bтыс)(?<!\bмлн)(?<!\bмлрд)[.!?]+(?:\s+|$)', buffer)
-                if not match:
-                    break
-                end_idx = match.end()
-                sentence = buffer[:end_idx].strip()
-                buffer = buffer[end_idx:]
-                if sentence:
-                    yield normalize_for_silero(sentence)
-
-        if buffer.strip():
-            yield normalize_for_silero(buffer.strip())
 
     except Exception as e:
         if buffer.strip():
             yield normalize_for_silero(buffer.strip())
         print(f"\n{RED}[GigaChat Stream Error]: {e}{RESET}")
-    finally:
-        if res is not None:
-            res.close()
